@@ -217,5 +217,5 @@ A tree with 200 leaf nodes has essentially memorized the training data, carving 
 
 # Appendix
 
-- GitHub Repo: [Add your repo link once created]
-- Rendered HTML: [Add your GitHub Pages link once published]
+- GitHub Repo: https://github.com/daisyxhernandez20-oss/IBM-6540-M09-Trees-Reflection
+- Rendered HTML: https://daisyxhernandez20-oss.github.io/IBM-6540-M09-Trees-Reflection/Hernandez_Daisy-Trees-Reflection-Group-Project.html
