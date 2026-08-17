@@ -1,0 +1,221 @@
+---
+title: "Reflection on Trees with Group Project Data"
+subtitle: "Analytics Objective: Do purchase timing patterns differ across customer segments?"
+author: "Daisy Hernandez"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    toc-expand: 1
+    toc-location: right-body
+    toc-title: "Contents"
+    number-sections: true
+    code-fold: show
+    code-tools: true
+    theme: cosmo
+    highlight-style: github
+    df-print: paged
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+  freeze: true
+---
+
+# Analytics Objective
+
+I want to understand whether the timing of a customer's purchases, specifically how many days pass between purchases, differs depending on their age group. As a customer, knowing this helps explain whether older or younger shoppers are naturally more frequent buyers, which could shape how relevant and well-timed marketing outreach feels to them.
+
+- **Learning type:** Supervised learning
+- **Outcome variable:** `avg_days_between_purchases` (continuous)
+- **Feature variables:** `age_group` (categorical), `n_purchases` (continuous), `avg_price` (continuous), `online_share` (continuous), `age` (continuous), `club_member_status` (categorical), `fashion_news_frequency` (categorical)
+- **Method category:** Regression-focused methods, since the outcome is continuous rather than a category
+
+# Method Selection
+
+```{r}
+library(tidyverse)
+library(tidymodels)
+library(rpart.plot)
+```
+
+I chose a regression tree for this AO because my outcome, average days between purchases, is continuous rather than categorical, and regression trees split the data into groups that each get a predicted average, which is easy to interpret and visualize for a marketing audience.
+
+# Data Preparation
+
+```{r}
+transactions <- read_csv("transactions_train.csv")
+customers <- read_csv("customers.csv")
+
+set.seed(123)
+trans_sample <- transactions |> slice_sample(n = 75000)
+
+purchase_gaps <- trans_sample |>
+  arrange(customer_id, t_dat) |>
+  group_by(customer_id) |>
+  mutate(days_since_last = as.numeric(t_dat - lag(t_dat))) |>
+  summarise(avg_days_between_purchases = mean(days_since_last, na.rm = TRUE),
+            n_purchases = n(),
+            avg_price = mean(price, na.rm = TRUE),
+            online_share = mean(sales_channel_id == 2, na.rm = TRUE),
+            .groups = "drop") |>
+  filter(n_purchases > 1, !is.na(avg_days_between_purchases))
+```
+
+```{r}
+customers_seg <- customers |>
+  mutate(age_group = case_when(
+    age < 25 ~ "Under 25",
+    age >= 25 & age < 40 ~ "25-39",
+    age >= 40 & age < 60 ~ "40-59",
+    age >= 60 ~ "60+",
+    TRUE ~ NA_character_
+  ))
+
+model_data <- purchase_gaps |>
+  left_join(customers_seg |> select(customer_id, age_group, age, club_member_status,
+                                     fashion_news_frequency),
+            by = "customer_id") |>
+  filter(!is.na(age_group), !is.na(age))
+```
+
+# Machine Learning Process
+
+## Data Splitting and Recipe
+
+```{r}
+set.seed(123)
+tree_split <- initial_split(model_data, prop = 0.75, strata = avg_days_between_purchases)
+tree_train <- training(tree_split)
+tree_test  <- testing(tree_split)
+
+tree_recipe <- recipe(avg_days_between_purchases ~ age_group + n_purchases + avg_price +
+                         online_share + age + club_member_status + fashion_news_frequency,
+                       data = tree_train) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+```
+
+## Model Specification and Fitting
+
+```{r}
+tree_spec <- decision_tree() |> set_engine("rpart") |> set_mode("regression")
+
+tree_fit <- workflow() |> add_recipe(tree_recipe) |> add_model(tree_spec) |> fit(data = tree_train)
+```
+
+## Model Evaluation
+
+```{r}
+tree_preds <- predict(tree_fit, tree_test) |> bind_cols(tree_test)
+tree_preds |> metrics(truth = avg_days_between_purchases, estimate = .pred)
+```
+
+The regression tree's baseline performance shows a weak fit, consistent with what I found in my group project and M08 reflection. This tells me age group and purchase behavior alone don't strongly predict purchase timing.
+
+# Alternative Methods to Improve Performance
+
+```{r}
+rf_spec <- rand_forest() |> set_engine("ranger", importance = "impurity") |> set_mode("regression")
+rf_fit <- workflow() |> add_recipe(tree_recipe) |> add_model(rf_spec) |> fit(data = tree_train)
+
+rf_preds <- predict(rf_fit, tree_test) |> bind_cols(tree_test)
+rf_preds |> metrics(truth = avg_days_between_purchases, estimate = .pred)
+```
+
+To try to improve on the single tree, I fit a random forest, an ensemble of many trees, since ensembles typically reduce the overfitting risk of one tree and can capture more complex patterns.
+
+# Comparing Methods with Cross-Validation
+
+```{r}
+set.seed(123)
+tree_folds <- vfold_cv(tree_train, v = 10, strata = avg_days_between_purchases)
+
+tree_wf <- workflow() |> add_recipe(tree_recipe) |> add_model(tree_spec)
+rf_wf   <- workflow() |> add_recipe(tree_recipe) |> add_model(rf_spec)
+
+tree_cv <- fit_resamples(tree_wf, resamples = tree_folds, metrics = metric_set(rmse, rsq, mae))
+rf_cv   <- fit_resamples(rf_wf, resamples = tree_folds, metrics = metric_set(rmse, rsq, mae))
+
+collect_metrics(tree_cv)
+collect_metrics(rf_cv)
+```
+
+The cross-validated results confirm what the single train/test split showed. The random forest slightly outperforms the decision tree across all 10 folds, with a mean RMSE of 165.63 compared to the tree's 166.24, a small but consistent improvement. R-squared tells a similar story, the tree's cross-validated R-squared was essentially undefined (NaN, since it predicted a constant value in most folds), while the random forest achieved a modest 0.0109. This is consistent with both my group project and M08 findings, ensembling reduces error slightly, but neither method captures much of the real variation in purchase timing.
+
+# Feature Importance
+
+```{r}
+importance_scores <- rf_fit |>
+  extract_fit_parsnip() |>
+  pluck("fit") |>
+  pluck("variable.importance") |>
+  sort(decreasing = TRUE)
+
+importance_df <- data.frame(
+  variable = names(importance_scores),
+  importance = importance_scores
+)
+
+ggplot(importance_df, aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#2c3e50") +
+  coord_flip() +
+  labs(title = "Variable Importance", x = "", y = "Importance Score") +
+  theme_minimal()
+```
+
+As expected, `n_purchases` dominates the variable importance chart by a wide margin over every other predictor, including `age_group`. This confirms that how often a customer has already purchased is a far stronger signal of their purchase timing rhythm than any demographic attribute, consistent with what I found in both my original group project analysis and the M08 regularization exercises.
+
+# Decision Tree Pruning
+
+Since my Analytics Objective uses a continuous outcome rather than a categorical one, I use **test RMSE** in place of AUC for this pruning analysis. AUC is a classification metric and does not apply to a regression tree, RMSE serves the equivalent role of showing how prediction error changes as the tree's complexity changes.
+
+```{r}
+fit_tree_cp <- function(cp_value) {
+  spec <- decision_tree(cost_complexity = cp_value) |>
+    set_engine("rpart") |>
+    set_mode("regression")
+
+  fit <- workflow() |> add_recipe(tree_recipe) |> add_model(spec) |> fit(data = tree_train)
+
+  train_rmse <- predict(fit, tree_train) |> bind_cols(tree_train) |>
+    rmse(truth = avg_days_between_purchases, estimate = .pred) |> pull(.estimate)
+  test_rmse  <- predict(fit, tree_test) |> bind_cols(tree_test) |>
+    rmse(truth = avg_days_between_purchases, estimate = .pred) |> pull(.estimate)
+
+  n_leaves <- fit |> extract_fit_engine() |> pluck("frame") |> filter(var == "<leaf>") |> nrow()
+
+  tibble(cost_complexity = cp_value, train_rmse = train_rmse, test_rmse = test_rmse, n_leaves = n_leaves)
+}
+
+cp_values <- c(0.0001, 0.001, 0.005, 0.01, 0.05, 0.10)
+cp_results <- map_dfr(cp_values, fit_tree_cp)
+cp_results
+```
+
+```{r}
+cp_results |>
+  pivot_longer(cols = c(train_rmse, test_rmse), names_to = "set", values_to = "rmse_value") |>
+  ggplot(aes(x = cost_complexity, y = rmse_value, color = set)) +
+  geom_line() +
+  geom_point() +
+  scale_x_log10() +
+  labs(title = "Train vs Test RMSE Across Cost Complexity Values",
+       x = "Cost Complexity (log scale)", y = "RMSE") +
+  theme_minimal()
+```
+
+Test RMSE reaches its minimum at cost_complexity = 0.005 (test RMSE = 167.07), the lowest point across all six values tested. At that same cp value, train RMSE is 165.52, close to the test RMSE, meaning this tree isn't badly overfitting. The optimal tree at cp = 0.005 has just 2 leaf nodes.
+
+This is a clear illustration of the overfitting pattern: at cp = 0.0001, the tree grows to 319 leaf nodes and achieves the lowest train RMSE (146.61) by far, but its test RMSE balloons to 183.60, the worst of any value tested, a textbook overfitting signature. As cp increases beyond 0.005, the tree collapses to a single leaf node by cp = 0.01, essentially just predicting the overall average for everyone, which is why train and test RMSE converge to the same value (166.27 and 168.08) from that point on, there's no more tree structure left to either overfit or meaningfully improve. The best generalization occurs at the small middle ground of cp = 0.005, where the tree has just enough structure to slightly outperform a flat average without memorizing noise in the training data.
+
+**In plain English, why might a tree with 200 leaf nodes perform worse on new customers than a tree with 15 leaf nodes, even though it was more accurate on training data?**
+
+A tree with 200 leaf nodes has essentially memorized the training data, carving out extremely narrow, specific groups of customers that fit the training set almost perfectly. But those narrow splits often reflect noise or one-off quirks in the training data rather than genuine, repeatable patterns. When that same overly complex tree is applied to new customers it hasn't seen before, it tends to make poor predictions because it's applying overly specific rules that don't generalize. A tree with only 15 leaf nodes captures broader, more stable patterns that are more likely to hold true for new customers, even if it looks slightly less accurate on the training data itself. This is the classic bias-variance tradeoff, the deeper tree has low bias but high variance, while the shallower tree trades a bit of bias for much lower variance and better generalization.
+
+# Appendix
+
+- GitHub Repo: [Add your repo link once created]
+- Rendered HTML: [Add your GitHub Pages link once published]
